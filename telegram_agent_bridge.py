@@ -360,12 +360,24 @@ def make_backend(config: Config) -> AgentBackend:
     return CodexBackend(config)
 
 
+# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
+# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
+# two methods accept the option; captions of photos and files have no link preview.
+LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
+
+
+def without_link_preview(method, params):
+    if method not in LINK_PREVIEW_METHODS:
+        return params
+    return {**params, "link_preview_options": '{"is_disabled": true}'}
+
+
 class TelegramClient:
     def __init__(self, token: str) -> None:
         self.api = f"https://api.telegram.org/bot{token}"
 
     def call(self, method: str, timeout: int = 60, **params: Any) -> dict[str, Any] | None:
-        data = urllib.parse.urlencode(params).encode()
+        data = urllib.parse.urlencode(without_link_preview(method, params)).encode()
         url = f"{self.api}/{method}"
         for attempt in range(3):
             try:
