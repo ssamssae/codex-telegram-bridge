@@ -3767,6 +3767,18 @@ def telegram_edit_error(payload: Any) -> str:
     return ""
 
 
+# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
+# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
+# two methods accept the option; captions of photos and files have no link preview.
+LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
+
+
+def without_link_preview(method, params):
+    if method not in LINK_PREVIEW_METHODS:
+        return params
+    return {**params, "link_preview_options": '{"is_disabled": true}'}
+
+
 class TelegramClient:
     def __init__(self, token: str, chat_id: str, emoji: str, chunk_size: int) -> None:
         self.token = token
@@ -3835,7 +3847,7 @@ class TelegramClient:
         )
         if cutover_payload is not None and not fallback_legacy:
             return cutover_payload
-        data = urllib.parse.urlencode(params).encode()
+        data = urllib.parse.urlencode(without_link_preview(method, params)).encode()
         url = f"{self.api}/{method}"
         attempts = max(1, _attempts)
         # C3 (T-260705-72): 429 는 retry_after 를 지켜 기다렸다 재시도 — flood 대기는
