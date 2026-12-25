@@ -2,6 +2,10 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Web guide · 웹 설명서](https://product.kangdaejong.com/codex-telegram-bridge/) · [Web verification](docs/feature-map.md)
 
+> **Security update (0.9.25):** In 0.9.24 and older, the bridge could approve a Codex permission prompt that nobody had answered. Update with `pipx upgrade codex-telegram-bridge` (or `pip install -U codex-telegram-bridge`), then restart the bridge. Codex in native Windows, without WSL, is not fixed yet.
+
+> **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
+
 [![Release](https://img.shields.io/github/v/release/ssamssae/codex-telegram-bridge)](https://github.com/ssamssae/codex-telegram-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -906,6 +910,7 @@ Required settings are intentionally small and explicit.
 | `CRB_TMUX_SOCKET` | repl only | `codex` | tmux socket for the visible Codex TUI. |
 | `CRB_TMUX_SESSION` | repl only | `codex` | tmux session or target for the visible Codex TUI. |
 | `CRB_TMUX_SUBMIT_KEY` | repl only | `Tab` | key sent after pasting Telegram prompts into Codex. |
+| `CRB_SUBMIT_SCREEN_GUARD` | repl only | `1` | press Enter only while your message is visible in the Codex input box. `0` turns this check off. tmux only. |
 | `CRB_TYPING_MAX_SECONDS` | no | `7200` | Maximum lifetime for repeated Telegram `typing` actions during one visible Codex turn. |
 | `CRB_TELEGRAM_FALLBACK_SECONDS` | no | `90` | One-shot fallback progress reply delay for Telegram-origin REPL prompts when `final_answer` is delayed. Set `0` to disable. |
 | `CRB_FLOW_MIRROR` | no | `0` | Opt in to live Codex tool/stage mirroring. The flag `~/.config/codex-telegram-bridge/flow-mirror.on` is an equivalent runtime gate. |

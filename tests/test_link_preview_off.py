@@ -105,7 +105,9 @@ class LinkPreviewTest(unittest.TestCase):
         for file, senders in SENDERS.items():
             with self.subTest(file=file):
                 source = (ROOT / file).read_text(encoding="utf-8")
-                self.assertEqual(len(re.findall(r"without_link_preview\(method, (?:params|payload)\)", source)), senders + 1)
+                # Count the calls only. The definition line is skipped, so its signature may carry type hints.
+                calls = re.findall(r"(?<!def )without_link_preview\(method, (?:params|payload)\)", source)
+                self.assertEqual(len(calls), senders)
 
 
 if __name__ == "__main__":

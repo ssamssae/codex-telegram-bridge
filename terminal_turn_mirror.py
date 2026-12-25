@@ -233,9 +233,17 @@ def handoff_context(text: str, receiver: str, receiver_engine: str = "claude", *
         r"^(?:from=|\[(?:directive-|claude-skills HEAD|APPROVED-FLEET|CLAUDE-REVIEW-ROUTE)|<[^>]+>$)", line)
         and not re.fullmatch(r"T-\d{6}-\d+", line)
         and not (skip_line and skip_line(line))]
-    title = lines[0] if lines else "전달받은 작업"
+    # T-261124-047: handoff-set 인계의 첫 줄은 「[handoff-set] 티켓 노트를 먼저 읽고…」 안내라
+    # 카드 제목이 무슨 일인지 말하지 못했다. 그 안내 줄은 버리고 「요약:」 줄을 제목으로 쓴다.
+    summary = next((line.split(":", 1)[1].strip() for line in lines
+                    if re.match(r"^요약\s*:", line) and line.split(":", 1)[1].strip()), "")
+    lines = [line for line in lines if not line.startswith("[handoff-set]")]
+    title = summary or (lines[0] if lines else "전달받은 작업")
     title = re.sub(r"^#+\s*|^\[(?:명령|지시)\]\s*", "", title)
-    title = " ".join(mask_secrets(title.replace(task, "")).split()).strip(" —:|-#")
+    title = " ".join(mask_secrets(title.replace(task, "")).split())
+    title = re.sub(r"^(?:(?:요약|지시)\s*:|[\s—:|#-])+", "", title).strip(" —:|-#")
+    if summary:  # 요약은 지시 전문을 한 줄로 이은 것 — 제목 뒤의 「보고 수신자」·「## 절」부터는 버린다.
+        title = re.split(r"\s+(?:#{1,6}\s|보고\s*수신자\s*:)", title, maxsplit=1)[0].strip(" —:|-#")
     title = title[:159] + "…" if len(title) > 160 else title
     source = label(sender) + (" " + ENGINE_LABELS[sender_engine] if sender_engine else "")
     return {"title": title or "전달받은 작업", "task_id": task,
