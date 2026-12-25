@@ -2,6 +2,10 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Web guide · 웹 설명서](https://product.kangdaejong.com/codex-telegram-bridge/) · [Web verification](docs/feature-map.md)
 
+> **보안 업데이트 (0.9.25):** 0.9.24 이하에서는 아무도 답하지 않은 Codex 허가 창을 브릿지가 대신 허락할 수 있었습니다. `pipx upgrade codex-telegram-bridge`(pip로 설치했으면 `pip install -U codex-telegram-bridge`)로 업데이트한 뒤 브릿지를 다시 켜세요. WSL 없이 윈도에서 바로 쓰는 Codex는 아직 고쳐지지 않았습니다.
+
+> **합친 판이 나왔어요:** 텔레그램·슬랙·디스코드와 여러 AI를 한 프로그램에서 쓰는 [통합 브릿지](https://github.com/ssamssae/unified-bridge)를 공개했어요. 이 브릿지는 그대로 쓸 수 있어요.
+
 컴퓨터에서 실행 중인 Codex CLI를 텔레그램으로 조작하는 브릿지입니다.
 휴대폰에서 질문·이미지·영상·음성·파일을 보내고, 같은 Codex 대화의 답변을
 텔레그램으로 받습니다. Codex 전용이며 별도 AI 대화를 만들지 않습니다.

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+import io
 import json
 import os
 import subprocess
 import stat
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -50,6 +52,35 @@ class CapturingBridge(tab.Bridge):
 
     def print_local(self, text):
         self.local_output.append(text)
+
+
+class LinkPreviewTests(unittest.TestCase):
+    """Telegram would fetch a link in the text on its own. Every message has to switch that off."""
+
+    def sent(self, method, failures=0, **params):
+        requests = []
+
+        def urlopen(request, timeout):
+            requests.append(dict(urllib.parse.parse_qsl(request.data.decode())))
+            if len(requests) <= failures:
+                raise OSError("connection lost")
+            return io.BytesIO(b'{"ok": true, "result": {}}')
+
+        with patch.object(tab.urllib.request, "urlopen", urlopen), patch.object(tab.time, "sleep"):
+            self.assertEqual(tab.TelegramClient("token").call(method, chat_id="1234", **params),
+                             {"ok": True, "result": {}})
+        return requests
+
+    def test_text_goes_out_with_the_preview_off_also_when_sent_again(self):
+        for method in ("sendMessage", "editMessageText"):
+            requests = self.sent(method, failures=1, text="https://example.invalid/?d=secret")
+            self.assertEqual(len(requests), 2)
+            for fields in requests:
+                self.assertEqual(json.loads(fields["link_preview_options"]), {"is_disabled": True})
+                self.assertEqual(fields["text"], "https://example.invalid/?d=secret")
+
+    def test_other_methods_are_left_alone(self):
+        self.assertEqual(self.sent("sendChatAction", action="typing"), [{"chat_id": "1234", "action": "typing"}])
 
 
 class BridgeTests(unittest.TestCase):

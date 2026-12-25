@@ -170,7 +170,8 @@ FLOW_DONE_LABELS = dict(_flow_progress.FLOW_DONE_LABELS)
 # 카드는 이벤트가 있을 때만 렌더된다. 워커가 한 도구를 오래 도는 구간엔 이벤트가 없어 카드가
 # 정지하고, 그 정지는 죽은 턴과 화면상 완전히 같다. 값은 claude 쪽과 동일하게 둔다 —
 # 쌍둥이가 갈라지면 사용자가 노드마다 다른 규칙을 외워야 한다.
-FLOW_HEARTBEAT_SECONDS = 45.0
+# T-261206-176: claude 쪽 45→60초에 맞춤(쌍둥이 상수 시험). 코덱스 엔진은 12/06 오프보딩이라 동작 영향 없음.
+FLOW_HEARTBEAT_SECONDS = 60.0
 # ⚠️ 상한이 안전핀이다. 무한 하트비트는 **죽은 턴이 영원히 살아있어 보이는** 정반대 사고이고,
 # 원 증상보다 위험하다. 상한을 넘기면 갱신을 멈추고 카드를 얼린다(= 종전 동작).
 FLOW_HEARTBEAT_MAX_TICKS = 40
@@ -372,6 +373,14 @@ CLEAR_PROBE_FOREIGN_INPUT_RE = re.compile(
     r"(?m)^\s*(?:/(?!status\s*$)\w+|[›»] (?!" + CODEX_COMPOSER_PLACEHOLDER_PATTERN + r"\s*$|/status\s*$)\S)")
 # A Session row inside a bordered or borderless card.
 CLEAR_STATUS_SESSION_ROW_RE = re.compile(r"(?m)^\s*(?:│\s*)?" + CODEX_SESSION_FIELD_RE.pattern)
+# Footer rows under the composer. A dialog replaces the composer and its footer.
+CODEX_COMPOSER_FOOTER_RE = re.compile(
+    r"\bContext \d{1,3}%|for shortcuts|\bSide from main thread\b|\bto queue\b", re.IGNORECASE)
+# Key hints on the last rows of approval, question and picker panels.
+CODEX_DIALOG_HINT_RE = re.compile(
+    r"\b(?:press enter|enter submit|enter to (?:confirm|select|continue)|"
+    r"esc(?:ape)? to (?:cancel|go back|close|skip))\b", re.IGNORECASE)
+CODEX_PASTED_CONTENT_RE = re.compile(r"\[PastedContent(\d+)chars\]")
 # ─ end Codex screen vocabulary ────────────────────────────────────────────────
 CLEAR_IDLE_COMPOSER_RE = re.compile(CODEX_COMPOSER_PLACEHOLDERS[0], re.IGNORECASE)
 CLEAR_RESUME_HINT_RE = re.compile(
@@ -423,7 +432,7 @@ CLEAR_SIDECAR_KEEP = 20
 CLEAR_SIDECAR_MAX_CHARS = 65536
 CLEAR_SIDECAR_REASONS = frozenset({
     "composer_not_idle", "composer_changed_after_view_clear",
-    "reset_view_unrecognized", "fresh_status_unrecognized",
+    "reset_view_unrecognized", "fresh_status_unrecognized", "status_not_submitted",
 })
 _CLEAR_SIDECAR_EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 _CLEAR_SIDECAR_HOME_RE = re.compile(r"((?:^|[\s/\\])(?:Users|home)[/\\])([^/\\\s]+)")
@@ -1820,6 +1829,96 @@ def current_composer_footer_region(screen: str) -> str:
     while below and not below[-1].strip():
         below.pop()
     return "\n".join(below)
+
+
+def submit_screen_guard_enabled() -> bool:
+    # 0 이면 붙여 넣기 앞과 첫 Enter 앞에서 입력칸을 확인하지 않는다(되풀이 Enter 의 조건은 그대로다).
+    # 코덱스가 입력칸 모양을 바꿔 확인이 늘 실패할 때 쓰는 비상 스위치다 (T-261225-012).
+    return bool_env("CRB_SUBMIT_SCREEN_GUARD", True)
+
+
+class SubmitBlocked(RuntimeError):
+    """입력칸에 우리 글이 안 보여서 Enter 를 치지 않았다 (T-261225-012).
+
+    pasted=False 는 붙여 넣기 전에, True 는 붙여 넣은 뒤에 멈춘 것이다. 어느 쪽이든 글은 제출되지 않았다.
+    """
+
+    def __init__(self, reason: str, *, pasted: bool) -> None:
+        super().__init__(f"submit blocked: {reason}")
+        self.pasted = pasted
+
+
+COMPOSER_MATCH_MIN_CHARS = 8
+
+
+def compact_screen_text(text: str) -> str:
+    """줄바꿈 자리와 안 보이는 글자는 화면이 정하므로 빼고 견준다."""
+    return re.sub(r"[\s\u200b-\u200d\u2060\ufe0e\ufe0f\ufeff]+", "", text)
+
+
+def codex_composer_box(screen: str, ours: str = "") -> list[str] | None:
+    """마지막 「›」 줄부터 화면 끝까지(입력칸 글과 아래 상태 줄). 입력칸이 아니면 None (T-261225-012).
+
+    허가·질문 창은 입력칸을 밀어내고 그 자리에 뜬다. 그때 마지막 「›」 는 보기 줄이거나 대화에 남은 옛 글이다.
+    ours 는 우리가 붙인 글이다. 그 글에 든 번호 목록이나 단추 안내 문구를 창으로 오해하지 않게 한다.
+    """
+    lines = clean_pane_lines(screen or "")
+    start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(("›", "»"))), None)
+    if start is None:
+        return None
+    box = [lines[start][1:]]
+    for line in lines[start + 1:]:
+        if line.startswith((f"• {QUEUED_INPUTS_TITLE}", f"• {QUEUED_INPUTS_LEGACY_TITLE}")):
+            break
+        if line.startswith(("•", "◦", "■")):
+            return None  # 대화 줄이 이어진다 = 이 「›」 는 이미 보낸 글이다
+        box.append(line)
+    rows = [line.strip() for line in lines[start + 1:] if line.strip()]
+    own = compact_screen_text(ours)
+    if any(CODEX_DIALOG_HINT_RE.search(row) and compact_screen_text(row) not in own for row in rows[-3:]):
+        return None
+    if not composer_footer_visible(box):
+        first = box[0].strip()
+        if OPTION_LINE_RE.match(first) and compact_screen_text(first) not in own:
+            return None
+    return box
+
+
+def composer_footer_visible(box: list[str]) -> bool:
+    rows = [line for line in box[1:] if line.strip()]
+    return any(CODEX_COMPOSER_FOOTER_RE.search(row) for row in rows[-3:])
+
+
+def composer_box_is_empty(box: list[str]) -> bool:
+    return bool(CODEX_EMPTY_COMPOSER_RE.fullmatch("› " + box[0].strip()))
+
+
+def composer_box_holds_prompt(box: list[str] | None, prompt: str) -> bool:
+    """입력칸에 보이는 글이 우리가 붙인 글인가. 긴 글은 접힌 표시나 화면에 남은 끝부분으로 알아본다."""
+    ours = compact_screen_text(prompt)
+    if not box or not ours or composer_box_is_empty(box):
+        return False
+    whole = compact_screen_text("".join(box))
+    if is_codex_slash_command(prompt):
+        return whole.startswith(ours)
+    pasted = CODEX_PASTED_CONTENT_RE.search(whole)
+    if pasted and int(pasted[1]) == len(prompt):
+        return True
+    shown = ""
+    for line in box:
+        shown += compact_screen_text(line)
+        if shown == ours or (len(shown) >= COMPOSER_MATCH_MIN_CHARS and ours.endswith(shown)):
+            return True
+    # 사람이 쓰던 글 뒤에 붙은 경우.
+    return len(ours) >= COMPOSER_MATCH_MIN_CHARS and ours in whole
+
+
+def composer_box_head(box: list[str] | None) -> str:
+    """입력칸 글의 첫 문단. 비었거나 안내 문구뿐이면 ""."""
+    if not box or composer_box_is_empty(box):
+        return ""
+    end = next((i for i, line in enumerate(box) if not line.strip()), len(box))
+    return compact_screen_text("".join(box[:end]))
 
 
 def fast_model_identity(model: str) -> str:
@@ -3606,6 +3705,91 @@ OUTBOUND_FLOOD_METHODS = frozenset(
 )
 
 
+# T-261206-146: 429 공유 쿨다운(flood gate). 프로세스 안 쿨다운(flood_cooldown_until)만으로는
+# mesh_send·다른 브릿지가 같은 봇을 계속 때리고, 재시작하면 차단 사실을 잊는다. 그래서
+# scripts/lib/telegram_send_throttle.py 의 기존 스탬프(cooldown_arm/cooldown_remaining)를
+# 같이 쓴다 — 새 스탬프 형식은 만들지 않는다. 끄기: CRB_FLOOD_GATE=0 (예전 동작).
+FLOOD_GATE_ENV = "CRB_FLOOD_GATE"
+FLOOD_GATE_MARGIN_SECONDS = 2.0
+# 공유 쿨다운을 보지 않는 길: 수신(getUpdates 는 자기 retry_after 대로)·파일 메타 조회·버튼 응답.
+FLOOD_GATE_EXEMPT_METHODS = frozenset({"getUpdates", "getFile", "answerCallbackQuery"})
+# 쿨다운 만기 뒤 보관분(최종 답·승인 카드)을 한 통씩 내보내는 간격과, 그 감속을 유지하는 시간.
+FLOOD_GATE_DRAIN_INTERVAL_SECONDS = 5.0
+FLOOD_GATE_DRAIN_QUIET_SHORT_SECONDS = 15.0
+FLOOD_GATE_DRAIN_QUIET_LONG_SECONDS = 90.0
+_FLOOD_GATE_THROTTLE: Any = None
+
+
+def flood_gate_env_enabled() -> bool:
+    return (os.environ.get(FLOOD_GATE_ENV) or "").strip() != "0"
+
+
+def flood_gate_throttle_module() -> Any:
+    """공유 스탬프 모듈을 늦게 싣는다. 없거나 깨졌으면 None — 브릿지는 예전 동작으로 돈다."""
+    global _FLOOD_GATE_THROTTLE
+    if _FLOOD_GATE_THROTTLE is None:
+        try:
+            import importlib.util
+
+            path = Path(__file__).resolve().parent / "lib" / "telegram_send_throttle.py"
+            spec = importlib.util.spec_from_file_location("telegram_send_throttle", path)
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _FLOOD_GATE_THROTTLE = module
+        except Exception:  # noqa: BLE001 — 감속기 부재가 브릿지를 죽이면 안 된다
+            return None
+    return _FLOOD_GATE_THROTTLE
+
+
+def codex_flood_gate_keys(node: str) -> list[str]:
+    """이 노드 코덱스 봇에 mesh_send 가 쓰는 route["token_env"] 문자열들 (토큰값 아님, env 이름).
+
+    mesh_send.Routes.token_env(engine="codex") 와 같은 규칙: 「<노드 canonical env>,<fallback>」
+    (process_fallback) 또는 「<노드 canonical env>」 단독. 어느 쪽으로 불릴지 발신마다 다르므로
+    둘 다 세우고 둘 다 본다. 정책 파일을 못 읽으면 fallback 이름(브릿지 전용 키)만 남는다.
+    """
+    policy_path = Path(
+        os.environ.get("CRB_ROUTES_POLICY_JSON")
+        or Path(__file__).resolve().parents[1] / "policy" / "routes.json"
+    )
+    primary = ""
+    fallback = "CRB_BOT_TOKEN"
+    try:
+        payload = json.loads(policy_path.read_text(encoding="utf-8"))
+        telegram = payload.get("telegram") or {}
+        nodes = payload.get("nodes") or {}
+        wanted = str(node or "").strip().lower()
+        cfg = nodes.get(node) or {}
+        if not cfg and wanted:
+            for key, candidate in nodes.items():
+                if not isinstance(candidate, dict):
+                    continue
+                names = {
+                    str(key).lower(),
+                    str(candidate.get("node_key") or "").lower(),
+                    str(candidate.get("ssh_alias") or "").lower(),
+                }
+                names.update(str(alias).lower() for alias in (candidate.get("aliases") or []))
+                if wanted in names:
+                    cfg = candidate
+                    break
+        pattern = str(telegram.get("bot_token_env_pattern_codex") or "CODEX_BOT_TOKEN_<NODE_KEY>")
+        node_key = str(cfg.get("node_key") or "").upper()
+        primary = str(cfg.get("codex_bot_token_env") or "") or (
+            pattern.replace("<NODE_KEY>", node_key) if node_key else ""
+        )
+        fallback = str(telegram.get("bot_token_env_codex_fallback") or fallback)
+    except Exception:  # noqa: BLE001
+        primary = ""
+    keys: list[str] = []
+    for key in ((f"{primary},{fallback}" if primary else ""), primary, fallback):
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
 def jsonl_retry_sleep_seconds(
     telegram: Any,
     *,
@@ -3767,9 +3951,9 @@ def telegram_edit_error(payload: Any) -> str:
     return ""
 
 
-# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
-# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
-# two methods accept the option; captions of photos and files have no link preview.
+# T-261224-015: 글 속 주소를 텔레그램 서버가 미리보기로 열지 않게 한다. 숨은 글에 속은 AI 가 비밀을 넣은
+#   주소를 답에 적으면, 아무도 누르지 않아도 그 비밀이 새어 나간다. 이 칸은 아래 두 메서드만 받는다
+#   (사진·파일 설명에는 미리보기가 없다). 보관함·버스·원장의 값은 그대로 두고 나가기 직전에만 붙인다.
 LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
 
 
@@ -3780,6 +3964,10 @@ def without_link_preview(method, params):
 
 
 class TelegramClient:
+    # T-261206-146: __init__ 을 거치지 않고 만든 객체(시험)도 「공유 쿨다운 꺼짐」으로 읽히게 하는 기본값.
+    # 제자리에서 고치지 않는다 — 켤 때는 늘 새 목록을 인스턴스에 넣는다.
+    flood_gate_keys: list[str] = []
+
     def __init__(self, token: str, chat_id: str, emoji: str, chunk_size: int) -> None:
         self.token = token
         self.api = f"https://api.telegram.org/bot{token}"
@@ -3788,6 +3976,15 @@ class TelegramClient:
         self.chunk_size = chunk_size
         self.language = Language(default="en")
         self.flood_cooldown_until = 0.0
+        # T-261206-146: 빈 목록 = 공유 쿨다운 꺼짐(예전 동작). main() 이 enable_shared_flood_gate 로 켠다.
+        self.flood_gate_keys: list[str] = []
+        self._flood_gate_lock = threading.Lock()
+        self._flood_gate_blocked = False
+        self._flood_gate_blocked_long = False
+        self._flood_drain_active = False
+        self._flood_drain_quiet = FLOOD_GATE_DRAIN_QUIET_SHORT_SECONDS
+        self._flood_drain_mark = 0.0
+        self._flood_drain_next = 0.0
         # In-memory confirmed-prefix for a failed multi-chunk send. Lost on restart.
         self._answer_chunk_progress: dict[str, int] = {}
         self._viewer_chunk_progress: dict[str, int] = {}
@@ -3808,10 +4005,104 @@ class TelegramClient:
 
     def outbound_retry_wait_seconds(self, now: float | None = None) -> float:
         stamp = time.monotonic() if now is None else now
-        return max(0.0, self.flood_cooldown_until - stamp)
+        local = max(0.0, self.flood_cooldown_until - stamp)
+        if not self.flood_gate_keys:
+            return local
+        return max(local, self._flood_gate_shared_remaining())
 
     def clear_flood_cooldown(self) -> None:
         self.flood_cooldown_until = 0.0
+
+    # ── T-261206-146: 429 공유 쿨다운 ────────────────────────────────────────
+    def enable_shared_flood_gate(self, node: str) -> bool:
+        """공유 스탬프를 켠다. CRB_FLOOD_GATE=0 이거나 감속기 모듈이 없으면 꺼진 채(예전 동작)."""
+        self.flood_gate_keys = []
+        if not flood_gate_env_enabled():
+            return False
+        if flood_gate_throttle_module() is None:
+            log("TGERR", "flood gate off: telegram_send_throttle unavailable")
+            return False
+        self.flood_gate_keys = codex_flood_gate_keys(node)
+        return bool(self.flood_gate_keys)
+
+    def _flood_gated(self, method: str) -> bool:
+        if self.flood_gate_keys:
+            return method not in FLOOD_GATE_EXEMPT_METHODS
+        return method in OUTBOUND_FLOOD_METHODS
+
+    def _flood_gate_shared_remaining(self) -> float:
+        throttle = flood_gate_throttle_module()
+        if throttle is None:
+            return 0.0
+        longest = 0.0
+        for key in self.flood_gate_keys:
+            try:
+                left = throttle.cooldown_remaining(key, str(self.chat_id))
+            except Exception:  # noqa: BLE001 — 스탬프 읽기 실패는 통과(fail-open)
+                left = None
+            if left is not None and left > longest:
+                longest = float(left)
+        return longest
+
+    def _flood_gate_arm(self, retry_after: float) -> None:
+        """429 를 받았다 — 같은 봇·같은 방을 겨누는 다른 발신 프로세스(mesh_send 등)도 멈추게 한다."""
+        throttle = flood_gate_throttle_module()
+        if throttle is None:
+            return
+        seconds = max(0.0, float(retry_after)) + FLOOD_GATE_MARGIN_SECONDS
+        for key in self.flood_gate_keys:
+            try:
+                throttle.cooldown_arm(key, str(self.chat_id), seconds)
+            except Exception as exc:  # noqa: BLE001
+                log("TGERR", f"flood gate stamp failed: {type(exc).__name__}")
+
+    def _flood_gate_note_blocked(self, remaining: float) -> None:
+        with self._flood_gate_lock:
+            self._flood_gate_blocked = True
+            if remaining > TELEGRAM_FLOOD_WAIT_CAP_SECONDS + FLOOD_GATE_MARGIN_SECONDS:
+                self._flood_gate_blocked_long = True
+
+    def _flood_drain_pass(self, method: str, *, droppable: bool) -> bool:
+        """쿨다운이 풀린 직후의 감속. True = 보내도 된다.
+
+        막혀 있던 동안 호출자 쪽에 쌓인 보관분(JSONL 커서의 최종 답·재발송 대기 승인 카드)이
+        만기와 동시에 몰려 나가면 곧바로 다시 429 다. 보관분은 5초 간격으로 한 통씩 내보내고,
+        그동안 진행 고치기·입력 중 표시 같은 버려도 되는 호출은 버린다.
+        """
+        if not self.flood_gate_keys:
+            return True
+        with self._flood_gate_lock:
+            now = time.monotonic()
+            if self._flood_gate_blocked:
+                self._flood_drain_quiet = (
+                    FLOOD_GATE_DRAIN_QUIET_LONG_SECONDS
+                    if self._flood_gate_blocked_long
+                    else FLOOD_GATE_DRAIN_QUIET_SHORT_SECONDS
+                )
+                self._flood_gate_blocked = False
+                self._flood_gate_blocked_long = False
+                self._flood_drain_active = True
+                self._flood_drain_mark = now
+                self._flood_drain_next = now
+            if not self._flood_drain_active:
+                return True
+            if now - self._flood_drain_mark >= self._flood_drain_quiet:
+                self._flood_drain_active = False
+                return True
+            if droppable:
+                wait = 0.0
+            else:
+                slot = max(now, self._flood_drain_next)
+                self._flood_drain_next = slot + FLOOD_GATE_DRAIN_INTERVAL_SECONDS
+                self._flood_drain_mark = slot
+                wait = slot - now
+        if droppable:
+            log("TGERR", f"{method} dropped: draining after flood cooldown")
+            return False
+        if wait > 0:
+            log("TGERR", f"{method} spaced {wait:.0f}s: draining after flood cooldown")
+            time.sleep(wait)
+        return True
 
     def _sleep_flood_slice(self, seconds: float) -> None:
         slice_s = min(max(0.0, float(seconds)), TELEGRAM_FLOOD_WAIT_CAP_SECONDS)
@@ -3835,11 +4126,20 @@ class TelegramClient:
         **params: Any,
     ) -> dict[str, Any] | None:
         self.assert_outbound_chat(params.get("chat_id"))
-        if method in OUTBOUND_FLOOD_METHODS:
+        gate = bool(self.flood_gate_keys)
+        gated = self._flood_gated(method)
+        if gated:
             remaining = self.outbound_retry_wait_seconds()
             if remaining > 0:
                 # New invocation: do not block getUpdates' thread. jsonl sleeps slices.
+                if gate:
+                    self._flood_gate_note_blocked(remaining)
                 log("TGERR", f"{method} skipped during flood cooldown {remaining:.0f}s")
+                return None
+            # 보관되는 것 = 재시도 예산이 있는 sendMessage(최종 답·승인 카드). 나머지는 버려도 된다.
+            if gate and not self._flood_drain_pass(
+                method, droppable=method != "sendMessage" or max(1, _attempts) <= 1
+            ):
                 return None
         cutover_payload = mesh_cutover_call(method, params)
         fallback_legacy = bool(
@@ -3856,8 +4156,14 @@ class TelegramClient:
         attempt = 0
         flood_waits = 0
         while True:
-            if method in OUTBOUND_FLOOD_METHODS:
+            if gated:
                 remaining = self.outbound_retry_wait_seconds()
+                if gate and remaining > TELEGRAM_FLOOD_WAIT_CAP_SECONDS + FLOOD_GATE_MARGIN_SECONDS:
+                    # 긴 차단(다른 프로세스가 세운 스탬프 포함)은 자지 않고 돌려준다 — 보관은 호출자 몫.
+                    self._flood_gate_note_blocked(remaining)
+                    log("TGERR", f"{method} returned without waiting: flood cooldown {remaining:.0f}s")
+                    mesh_ledger_record(method, params.get("chat_id"), params.get("text"), None, message_id=params.get("message_id"))
+                    return None
                 if remaining > 0:
                     slice_s = min(remaining, TELEGRAM_FLOOD_WAIT_CAP_SECONDS)
                     log("TGERR", f"{method} waiting {slice_s:.0f}s of {remaining:.0f}s flood cooldown")
@@ -3901,9 +4207,18 @@ class TelegramClient:
                                            edit_payload, message_id=params.get("message_id"))
                         return edit_payload
                 if exc.code == 429:
-                    wait = telegram_retry_after_seconds(body, exc.headers) + 1.0
-                    if method in OUTBOUND_FLOOD_METHODS:
+                    retry_after = telegram_retry_after_seconds(body, exc.headers)
+                    wait = retry_after + (FLOOD_GATE_MARGIN_SECONDS if gate else 1.0)
+                    if gated:
                         self.note_flood_retry_after(wait)
+                        if gate:
+                            # 짧은 429 도 스탬프를 남긴다 — mesh_send 가 그 사이 같은 봇을 때리지 않게.
+                            self._flood_gate_arm(retry_after)
+                            if retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS:
+                                self._flood_gate_note_blocked(wait)
+                                log("TGERR", f"{method} 429 flood retry_after {retry_after:.0f}s; returned without waiting")
+                                mesh_ledger_record(method, params.get("chat_id"), params.get("text"), None, message_id=params.get("message_id"))
+                                return None
                         if flood_waits < flood_budget:
                             flood_waits += 1
                             remaining = self.outbound_retry_wait_seconds()
@@ -3913,6 +4228,10 @@ class TelegramClient:
                                 f"not-before {remaining:.0f}s",
                             )
                             continue
+                    elif gate and method != "getUpdates" and retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS:
+                        # 버튼 응답 등: 긴 retry_after 를 수신 스레드에서 통째로 자지 않는다.
+                        log("TGERR", f"{method} 429 flood retry_after {retry_after:.0f}s; returned without waiting")
+                        return None
                     elif flood_waits < flood_budget:
                         # getUpdates: wait this call's retry_after only.
                         # Do not set outbound cooldown or skip later polls.
@@ -3987,6 +4306,14 @@ class TelegramClient:
         )
         # C2·C3 (T-260705-72): call() 과 동형 — 429 는 retry_after 대기 후 재시도(별도 예산),
         # 그 외 4xx(치수거부 PNG 등 영구 오류)는 즉시 단락해 폴백/공지 경로로 넘긴다.
+        gate = bool(self.flood_gate_keys)
+        if gate:
+            remaining = self.outbound_retry_wait_seconds()
+            if remaining > 0:
+                self._flood_gate_note_blocked(remaining)
+                log("TGERR", f"{method} upload skipped during flood cooldown {remaining:.0f}s")
+                return None
+            self._flood_drain_pass(method, droppable=False)
         attempt = 0
         flood_waits = 0
         while True:
@@ -3996,6 +4323,19 @@ class TelegramClient:
                 return payload if isinstance(payload, dict) else None
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
+                if exc.code == 429 and gate:
+                    retry_after = telegram_retry_after_seconds(body, exc.headers)
+                    self.note_flood_retry_after(retry_after + FLOOD_GATE_MARGIN_SECONDS)
+                    self._flood_gate_arm(retry_after)
+                    if retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS or flood_waits >= TELEGRAM_FLOOD_MAX_WAITS:
+                        self._flood_gate_note_blocked(retry_after)
+                        log("TGERR", f"{method} upload 429 flood retry_after {retry_after:.0f}s; returned without waiting")
+                        return None
+                    flood_waits += 1
+                    wait = retry_after + FLOOD_GATE_MARGIN_SECONDS
+                    log("TGERR", f"{method} upload 429 flood; waiting {wait:.0f}s ({flood_waits}/{TELEGRAM_FLOOD_MAX_WAITS})")
+                    time.sleep(wait)
+                    continue
                 if exc.code == 429 and flood_waits < TELEGRAM_FLOOD_MAX_WAITS:
                     flood_waits += 1
                     wait = min(telegram_retry_after_seconds(body, exc.headers) + 1.0, TELEGRAM_FLOOD_WAIT_CAP_SECONDS)
@@ -4489,6 +4829,8 @@ class TmuxTransport:
     """Behavior-compatible transport for the existing visible tmux REPL."""
 
     supports_pane_features = True
+    # 붙여 넣었지만 창이 떠서 못 낸 글. 창이 닫히면 입력칸에 그대로 남아 있다.
+    _unsent_prompt = ""
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -4536,25 +4878,82 @@ class TmuxTransport:
             raise RuntimeError(f"could not resolve pane pid: {raw!r}")
         return int(raw)
 
+    def _require_composer_unlocked(self, ours: str = "") -> str:
+        """붙이거나 지우기 앞: 입력칸이 보이는 화면을 돌려준다. 1초 안에 안 보이면 SubmitBlocked."""
+        for attempt in range(10):
+            if attempt:
+                time.sleep(0.1)
+            screen = self.capture_screen(30)
+            if codex_composer_box(screen, ours) is not None:
+                return screen
+        raise SubmitBlocked("composer not visible", pasted=False)
+
+    def _unsent_prompt_waiting_unlocked(self, payload: str) -> bool:
+        """전에 못 낸 같은 글이 입력칸에 그대로 있는가. 그러면 또 붙이지 않고 그 글을 낸다."""
+        if not payload or self._unsent_prompt != payload:
+            return False
+        return composer_box_holds_prompt(codex_composer_box(self.capture_screen(30), payload), payload)
+
+    def _wait_prompt_in_composer_unlocked(self, payload: str, before: str) -> None:
+        """첫 Enter 앞: 붙인 글이 입력칸에 보일 때까지 3초 안에서 기다린다. 안 보이면 SubmitBlocked.
+
+        모르는 창을 알아보려 하지 않는다. 우리 글이 보이는 것만 조건으로 삼는다 (T-261225-012).
+        """
+        box = None
+        for attempt in range(30):
+            if attempt:
+                time.sleep(0.1)
+            screen = self.capture_visible_screen()
+            if not screen:
+                # tmux 는 빈 창도 줄마다 줄바꿈을 낸다(3.4 실측). 한 글자도 없는 답은 견줄 화면이 없다는 뜻이다.
+                return
+            box = codex_composer_box(screen, payload)
+            if composer_box_holds_prompt(box, payload):
+                return
+        if (box and composer_footer_visible(box)
+                and composer_box_head(box) not in ("", composer_box_head(codex_composer_box(before, payload)))):
+            # 입력칸이 상태 줄까지 보이고 붙인 뒤에 글이 바뀌었다 = 우리 글이 다르게 그려졌다(그림 표시 등). 한 번만 친다.
+            log("REPL", "pasted prompt drawn differently; single submit")
+            return
+        self._unsent_prompt = payload
+        raise SubmitBlocked("prompt not visible in composer", pasted=True)
+
     def _paste_prompt_unlocked(self, prompt: str) -> None:
         payload = prompt.rstrip("\n")
         if not payload:
             return
         self.verify()
         slash_command = is_codex_slash_command(payload)
+        guard = submit_screen_guard_enabled()
         # A nonempty composer replaces the side footer with typing hints, so
         # detect the destination before paste-buffer changes that screen.
-        before = self.capture_screen(30) if not slash_command else ""
+        if guard:
+            before = self._require_composer_unlocked(payload)
+        else:
+            before = self.capture_screen(30) if not slash_command else ""
         side_input = not slash_command and is_side_screen(before)
         steer_input = side_input or (not slash_command and screen_has_repl_busy_marker(before))
-        self.tmux("load-buffer", "-", input_text=payload)
-        self.tmux("paste-buffer", "-p", "-t", self.config.pane_target)
+        if not self._unsent_prompt_waiting_unlocked(payload):
+            self.tmux("load-buffer", "-", input_text=payload)
+            self.tmux("paste-buffer", "-p", "-t", self.config.pane_target)
+        self._unsent_prompt = ""
         # Enter steers the running turn at its next tool boundary. Tab waits
         # for the whole turn, which can hide a status question for minutes.
         # Submit once when steering; idle input keeps its configured key.
         key = "Enter" if slash_command or steer_input else self.config.submit_key
         count = 1 if slash_command or steer_input else self.config.enter_count if key == "Enter" else 1
-        for _ in range(count):
+        # An approval dialog can open right after the paste or the submit, and
+        # Enter there accepts its first option. Press only while our text shows.
+        if key == "Enter" and guard:
+            self._wait_prompt_in_composer_unlocked(payload, before)
+        self.tmux("send-keys", "-t", self.config.pane_target, key)
+        time.sleep(0.3)
+        for _ in range(count - 1):
+            # The sent text stays in the transcript, so a repeat also needs the
+            # composer footer: an unknown dialog under it must not get Enter.
+            box = codex_composer_box(self.capture_visible_screen(), payload)
+            if not composer_box_holds_prompt(box, payload) or not composer_footer_visible(box):
+                return
             self.tmux("send-keys", "-t", self.config.pane_target, key)
             time.sleep(0.3)
 
@@ -4564,11 +4963,14 @@ class TmuxTransport:
 
     def replace_prompt(self, prompt: str) -> None:
         with self.composer_lock():
-            self._clear_composer_unlocked()
+            if not self._unsent_prompt_waiting_unlocked(prompt.rstrip("\n")):
+                self._clear_composer_unlocked()
             self._paste_prompt_unlocked(prompt)
 
     def _clear_composer_unlocked(self) -> None:
         self.verify()
+        if submit_screen_guard_enabled():
+            self._require_composer_unlocked(self._unsent_prompt)
         # C-u only clears text before the cursor. After a rejected slash command,
         # Codex can leave the cursor before stale text, so clear both sides.
         for key in ("C-e", "C-u", "C-a", "C-k"):
@@ -4665,7 +5067,10 @@ class TmuxTransport:
                 return ""
             return reply
 
-        self._paste_prompt_unlocked("/status")
+        try:
+            self._paste_prompt_unlocked("/status")
+        except SubmitBlocked:
+            return blocked("status_not_submitted")
         try:
             for _ in range(10):
                 time.sleep(0.1)
@@ -6417,6 +6822,28 @@ def extract_response_user_message(payload: dict[str, Any]) -> str | None:
     return "\n".join(parts) if has_input else None
 
 
+def task_complete_error_text(payload: dict[str, Any]) -> str:
+    """Text for a turn that ended on an error instead of an answer.
+
+    T-261116-025: when Codex hits its usage limit the turn ends with
+    task_complete(last_agent_message=None, error={...}). Dropping that event
+    left the typing indicator and flow card running for 30 minutes. Treat it
+    as the turn's completion and show the error once.
+    """
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return ""
+    message = str(error.get("message") or "").strip()
+    info = str(error.get("codex_error_info") or "").strip()
+    if not message and not info:
+        return ""
+    if info == "usage_limit_exceeded":
+        head = "⚠️ 코덱스 사용 한도에 걸려 이 턴이 멈췄어요. 답을 못 냈어요."
+    else:
+        head = "⚠️ 코덱스 오류로 이 턴이 멈췄어요. 답을 못 냈어요."
+    return head + ("\n" + message if message else "")
+
+
 def extract_event(record: dict[str, Any]) -> tuple[str, str] | None:
     kind = record.get("type")
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
@@ -6427,6 +6854,9 @@ def extract_event(record: dict[str, Any]) -> tuple[str, str] | None:
             message = payload.get("last_agent_message")
             if isinstance(message, str) and message.strip():
                 return "completion", message
+            error_text = task_complete_error_text(payload)
+            if error_text:
+                return "completion", error_text
             return None
         if payload_type == "user_message":
             return "user", str(payload.get("message") or "")
@@ -11870,6 +12300,8 @@ def main() -> int:
             TelegramClient(token, config.chat_id, config.emoji, config.telegram_chunk),
             build_repl_transport(config),
         )
+        # T-261206-146: 429 공유 쿨다운. CRB_FLOOD_GATE=0 이면 켜지지 않는다(예전 동작).
+        bridge.telegram.enable_shared_flood_gate(config.node)
     except Exception as exc:  # noqa: BLE001
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2

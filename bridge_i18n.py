@@ -157,6 +157,7 @@ _message('Checked option {v0}.', '{v0}번을 체크했어요')
 _message('Unchecked option {v0}.', '{v0}번 체크를 풀었어요')
 _message('Check at least one option first.', '하나 이상 체크한 뒤 눌러주세요')
 _message('Moved to the next screen.', '다음 화면으로 넘겼어요')
+_message('Submitted the checked answers.', '골라 둔 답을 제출했어요')
 _message('Could not confirm the change on the screen.', '화면에서 바뀐 것을 확인하지 못했어요')
 _message('Submitted.', '제출했어요')
 _message('Press a button to select that answer.', '버튼을 누르면 그 답이 골라져요.')
@@ -232,6 +233,7 @@ _message('The model list could not be loaded. Nothing was changed.', '모델 목
 _message('The terminal is busy or contains unfinished input. Nothing was changed.', '터미널이 대기 상태가 아니거나 작성 중인 입력이 있습니다. 변경하지 않았습니다.')
 _message('The current session already uses {v0}.', '현재 세션은 이미 {v0}입니다.')
 _message('Model change confirmed: {v0}\nThe CLI default model changes as well.', '모델 변경 확인: {v0}\nCLI 기본 모델도 함께 변경됩니다.')
+_message('This was a background agent task, so the main terminal may not show the result. Only a summary appears when it finishes.', '보조 에이전트 일이라 본 터미널에는 결과가 안 보일 수 있어요. 끝나면 요약만 올라와요.')
 _message('The model change is unconfirmed. Nothing was resent automatically. Use /model to check.', '모델 변경 결과 미확인. 자동 재전송하지 않았습니다. /model로 현재 상태를 확인하세요.')
 _message('The model change is unconfirmed. Check the terminal.', '모델 변경 결과 미확인. 터미널 상태를 확인하세요.')
 _message('Voice input: {v0}', '음성 입력: {v0}')
@@ -415,6 +417,7 @@ _message('Not sent: the queue is not ready for input now.', '대기열이 즉시
 _message('The queued message is already in the turn.', '기다리는 메시지가 없어요. 이미 들어갔어요.')
 _message('Not sent: the composer is not empty for input now.', '입력창이 비어 있지 않아 즉시입력을 보내지 않았어요.')
 _message('A question is open in the terminal, but its card was not delivered. Please answer it in the terminal.', '터미널에 질문 창이 열려 있는데 질문 카드가 전달되지 않았어요. 터미널에서 직접 답해 주세요.')
+_message('A question is open in the terminal, but its card could not be made. Please answer it in the terminal.', '터미널에 질문이 열렸는데 카드를 못 만들었어요. 터미널에서 직접 답해 주세요.')
 
 def normalize_language(value: object) -> str:
     code = re.split(r'[-_.]', str(value or '').strip().lower(), maxsplit=1)[0]

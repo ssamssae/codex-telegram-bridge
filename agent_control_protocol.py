@@ -20,6 +20,8 @@ import time
 NODES = ()
 # Native handoff endpoints. Keep the web/IDE UI's existing two-node scope.
 HANDOFF_NODES = ()
+# The meeting-room turn channel reaches the same four nodes (alias, not a copy).
+MEETING_NODES = HANDOFF_NODES
 ENGINES = ('claude', 'codex', 'cursor', 'grok')
 MAX_BODY = 65536
 
